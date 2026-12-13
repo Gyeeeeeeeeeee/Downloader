@@ -153,11 +153,28 @@ fun saveToDownloads(c: Context, f: File) {
 
 const val UA = "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/120.0 Mobile Safari/537.36"
 
-fun httpGet(u: String): String {
+fun httpGet(u: String, ua: String = UA): String {
     val c = java.net.URL(u).openConnection() as java.net.HttpURLConnection
-    c.setRequestProperty("User-Agent", UA)
+    c.setRequestProperty("User-Agent", ua)
     c.connectTimeout = 15000; c.readTimeout = 20000
     return c.inputStream.bufferedReader().use { it.readText() }
+}
+
+const val DESK = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36"
+
+// cadangan buat post FOTO TikTok: balikin daftar link gambar dipisah baris baru
+fun tiktokPhotos(u: String): String? {
+    runCatching {
+        val h = httpGet(u, DESK).replace("\\u002F", "/").replace("\\u0026", "&")
+        val l = Regex("\"imageURL\":\\{\"urlList\":\\[\"([^\"]+)\"").findAll(h).map { it.groupValues[1] }.distinct().toList()
+        if (l.isNotEmpty()) return l.joinToString("\n")
+    }
+    runCatching {
+        val j = org.json.JSONObject(httpGet("https://www.tikwm.com/api/?url=" + java.net.URLEncoder.encode(u, "UTF-8")))
+        val a = j.getJSONObject("data").optJSONArray("images")
+        if (a != null && a.length() > 0) return (0 until a.length()).joinToString("\n") { a.getString(it) }
+    }
+    return null
 }
 
 // cadangan buat Pinterest: ambil link GIF/MP4/gambar asli dari halaman pin
@@ -214,10 +231,19 @@ fun App(shared: MutableState<String?>) {
                 info = Info(i.title ?: "Tanpa judul", i.uploader ?: "", i.thumbnail, i.duration ?: 0)
                 msg = ""
             } catch (ex: Exception) {
-                val m = if (url.contains("pin")) runCatching { withContext(Dispatchers.IO) { pinMedia(url) } }.getOrNull() else null
+                val tt = url.contains("tiktok")
+                val m = withContext(Dispatchers.IO) {
+                    runCatching {
+                        if (tt) tiktokPhotos(url)
+                        else if (url.contains("pin.it") || url.contains("pinterest")) pinMedia(url)
+                        else null
+                    }.getOrNull()
+                }
                 if (m != null) {
                     direct = m
-                    info = Info("Pinterest ${m.substringAfterLast('.').substringBefore('?').uppercase()}", "", if (m.endsWith(".mp4")) null else m, 0)
+                    info = Info(
+                        if (tt) "Foto TikTok (${m.split("\n").size} gambar)" else "Pinterest ${m.substringBefore('?').substringAfterLast('.').uppercase()}",
+                        "", if (m.endsWith(".mp4")) null else m.substringBefore("\n"), 0)
                     msg = ""
                 } else {
                     msg = "Gagal: " + (ex.message?.lines()?.lastOrNull { it.isNotBlank() }?.take(180) ?: "tidak diketahui")
@@ -237,8 +263,14 @@ fun App(shared: MutableState<String?>) {
                 withContext(Dispatchers.IO) {
                     val d = direct
                     if (d != null) {
-                        val ext = d.substringAfterLast('.').substringBefore('?')
-                        fetchFile(d, File(dir, "pinterest_${System.currentTimeMillis()}.$ext")) { progress = it; msg = "${(it * 100).toInt()}%" }
+                        val us = d.split("\n")
+                        us.forEachIndexed { i, link ->
+                            var ext = link.substringBefore('?').substringAfterLast('.')
+                            if (ext.isEmpty() || ext.length > 4) ext = "jpg"
+                            fetchFile(link, File(dir, "foto_%02d_${System.currentTimeMillis()}.$ext".format(i + 1))) {
+                                progress = (i + it) / us.size; msg = "Gambar ${i + 1}/${us.size}"
+                            }
+                        }
                         return@withContext
                     }
                     val r = YoutubeDLRequest(url)
@@ -258,10 +290,11 @@ fun App(shared: MutableState<String?>) {
                         }
                     }
                 }
-                val f = dir.listFiles()?.filter { it.isFile && !it.name.endsWith(".part") && !it.name.endsWith(".ytdl") }
-                    ?.maxByOrNull { it.lastModified() } ?: error("File nggak ketemu")
-                withContext(Dispatchers.IO) { saveToDownloads(ctx, f) }
-                val tag = if (direct != null) "PIN" else if (audio) "MP3" else "${quality}p"
+                val ok = dir.listFiles()?.filter { it.isFile && !it.name.endsWith(".part") && !it.name.endsWith(".ytdl") }.orEmpty()
+                val fs = if (direct != null) ok.sortedBy { it.name } else listOfNotNull(ok.maxByOrNull { it.lastModified() })
+                if (fs.isEmpty()) error("File nggak ketemu")
+                withContext(Dispatchers.IO) { fs.forEach { saveToDownloads(ctx, it) } }
+                val tag = if (direct != null) "FOTO" else if (audio) "MP3" else "${quality}p"
                 val date = SimpleDateFormat("dd MMM, HH:mm", Locale("id")).format(Date())
                 val title = inf.title.replace("|", " ").replace("\n", " ")
                 history = (listOf("$tag|$title|$date") + history).take(50)
@@ -273,6 +306,23 @@ fun App(shared: MutableState<String?>) {
                 progress = -1f
                 err = !cancelled
                 msg = if (cancelled) "Dibatalin." else "Download gagal. Coba kualitas atau link lain."
+            }
+            busy = false
+        }
+    }
+
+    fun updateEngine() {
+        tab = 0; busy = true; err = false; msg = "Ngecek update mesin download..."
+        scope.launch {
+            try {
+                val st = withContext(Dispatchers.IO) {
+                    YoutubeDL.getInstance().updateYoutubeDL(ctx.applicationContext, YoutubeDL.UpdateChannel.STABLE)
+                }
+                msg = if (st.toString().contains("ALREADY")) "Mesin download udah versi terbaru."
+                else "Mesin download berhasil diupdate! Coba link yang tadi error."
+            } catch (ex: Exception) {
+                msg = "Gagal update: " + (ex.message?.take(120) ?: "cek koneksi internet")
+                err = true
             }
             busy = false
         }
@@ -309,6 +359,7 @@ fun App(shared: MutableState<String?>) {
             Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                 Chip("Unduh", tab == 0, Blue, 11) { tab = 0 }
                 Chip("Riwayat (${history.size})", tab == 1, Orange, 12) { tab = 1 }
+                Chip("Update", false, Green, 13) { if (ready && !busy) updateEngine() }
             }
             Spacer(Modifier.height(14.dp))
 
