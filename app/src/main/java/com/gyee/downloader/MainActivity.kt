@@ -151,6 +151,39 @@ fun saveToDownloads(c: Context, f: File) {
     f.delete()
 }
 
+const val UA = "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/120.0 Mobile Safari/537.36"
+
+fun httpGet(u: String): String {
+    val c = java.net.URL(u).openConnection() as java.net.HttpURLConnection
+    c.setRequestProperty("User-Agent", UA)
+    c.connectTimeout = 15000; c.readTimeout = 20000
+    return c.inputStream.bufferedReader().use { it.readText() }
+}
+
+// cadangan buat Pinterest: ambil link GIF/MP4/gambar asli dari halaman pin
+fun pinMedia(u: String): String? {
+    val h = httpGet(u).replace("\\u002F", "/").replace("\\/", "/")
+    for (ext in listOf("gif", "mp4")) {
+        Regex("https://[a-z0-9.]*pinimg\\.com/[^\"'\\\\ <>]+\\.$ext").find(h)?.let { return it.value }
+    }
+    return Regex("property=\"og:image\" content=\"([^\"]+)\"").find(h)?.groupValues?.get(1)
+}
+
+fun fetchFile(u: String, out: File, onProgress: (Float) -> Unit) {
+    val c = java.net.URL(u).openConnection() as java.net.HttpURLConnection
+    c.setRequestProperty("User-Agent", UA)
+    val total = c.contentLengthLong
+    c.inputStream.use { i ->
+        out.outputStream().use { o ->
+            val b = ByteArray(8192); var n: Int; var done = 0L
+            while (i.read(b).also { n = it } >= 0) {
+                o.write(b, 0, n); done += n
+                if (total > 0) onProgress(done.toFloat() / total)
+            }
+        }
+    }
+}
+
 // ---------- layar ----------
 @Composable
 fun App(shared: MutableState<String?>) {
@@ -168,18 +201,29 @@ fun App(shared: MutableState<String?>) {
     var msg by remember { mutableStateOf("") }
     var err by remember { mutableStateOf(false) }
     var cancelled by remember { mutableStateOf(false) }
+    var direct by remember { mutableStateOf<String?>(null) }
     var history by remember { mutableStateOf(loadHistory(ctx)) }
     val pid = "dl"
 
     fun fetch() {
         if (!url.startsWith("http")) { msg = "Tempel link yang bener dulu ya"; err = true; return }
-        busy = true; info = null; progress = -1f; err = false; msg = "Lagi nyari videonya..."
+        busy = true; info = null; direct = null; progress = -1f; err = false; msg = "Lagi nyari videonya..."
         scope.launch {
             try {
                 val i = withContext(Dispatchers.IO) { YoutubeDL.getInstance().getInfo(url) }
                 info = Info(i.title ?: "Tanpa judul", i.uploader ?: "", i.thumbnail, i.duration ?: 0)
                 msg = ""
-            } catch (ex: Exception) { msg = "Gagal: link nggak didukung atau videonya private"; err = true }
+            } catch (ex: Exception) {
+                val m = if (url.contains("pin")) runCatching { withContext(Dispatchers.IO) { pinMedia(url) } }.getOrNull() else null
+                if (m != null) {
+                    direct = m
+                    info = Info("Pinterest ${m.substringAfterLast('.').substringBefore('?').uppercase()}", "", if (m.endsWith(".mp4")) null else m, 0)
+                    msg = ""
+                } else {
+                    msg = "Gagal: " + (ex.message?.lines()?.lastOrNull { it.isNotBlank() }?.take(180) ?: "tidak diketahui")
+                    err = true
+                }
+            }
             busy = false
         }
     }
@@ -191,6 +235,12 @@ fun App(shared: MutableState<String?>) {
             val dir = File(ctx.getExternalFilesDir(null), "tmp").apply { deleteRecursively(); mkdirs() }
             try {
                 withContext(Dispatchers.IO) {
+                    val d = direct
+                    if (d != null) {
+                        val ext = d.substringAfterLast('.').substringBefore('?')
+                        fetchFile(d, File(dir, "pinterest_${System.currentTimeMillis()}.$ext")) { progress = it; msg = "${(it * 100).toInt()}%" }
+                        return@withContext
+                    }
                     val r = YoutubeDLRequest(url)
                     r.addOption("-o", "${dir.absolutePath}/%(title).80B.%(ext)s")
                     r.addOption("--no-playlist")
@@ -211,7 +261,7 @@ fun App(shared: MutableState<String?>) {
                 val f = dir.listFiles()?.filter { it.isFile && !it.name.endsWith(".part") && !it.name.endsWith(".ytdl") }
                     ?.maxByOrNull { it.lastModified() } ?: error("File nggak ketemu")
                 withContext(Dispatchers.IO) { saveToDownloads(ctx, f) }
-                val tag = if (audio) "MP3" else "${quality}p"
+                val tag = if (direct != null) "PIN" else if (audio) "MP3" else "${quality}p"
                 val date = SimpleDateFormat("dd MMM, HH:mm", Locale("id")).format(Date())
                 val title = inf.title.replace("|", " ").replace("\n", " ")
                 history = (listOf("$tag|$title|$date") + history).take(50)
