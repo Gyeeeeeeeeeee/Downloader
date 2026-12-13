@@ -65,6 +65,10 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         take(intent)
+        Thread.setDefaultUncaughtExceptionHandler { _, e ->
+            runCatching { File(filesDir, "crash.txt").writeText(android.util.Log.getStackTraceString(e).take(4000)) }
+            android.os.Process.killProcess(android.os.Process.myPid())
+        }
         setContent { App(shared) }
     }
     override fun onNewIntent(intent: Intent) {
@@ -230,7 +234,7 @@ fun App(shared: MutableState<String?>) {
                 val i = withContext(Dispatchers.IO) { YoutubeDL.getInstance().getInfo(url) }
                 info = Info(i.title ?: "Tanpa judul", i.uploader ?: "", i.thumbnail, i.duration ?: 0)
                 msg = ""
-            } catch (ex: Exception) {
+            } catch (ex: Throwable) {
                 val tt = url.contains("tiktok")
                 val m = withContext(Dispatchers.IO) {
                     runCatching {
@@ -302,7 +306,7 @@ fun App(shared: MutableState<String?>) {
                 progress = 1f; msg = "Beres! Tersimpan di Download/GyeeDownloader"
             } catch (ex: CancellationException) {
                 throw ex
-            } catch (ex: Exception) {
+            } catch (ex: Throwable) {
                 progress = -1f
                 err = !cancelled
                 msg = if (cancelled) "Dibatalin." else "Download gagal. Coba kualitas atau link lain."
@@ -320,7 +324,7 @@ fun App(shared: MutableState<String?>) {
                 }
                 msg = if (st.toString().contains("ALREADY")) "Mesin download udah versi terbaru."
                 else "Mesin download berhasil diupdate! Coba link yang tadi error."
-            } catch (ex: Exception) {
+            } catch (ex: Throwable) {
                 msg = "Gagal update: " + (ex.message?.take(120) ?: "cek koneksi internet")
                 err = true
             }
@@ -334,10 +338,16 @@ fun App(shared: MutableState<String?>) {
                 YoutubeDL.getInstance().init(ctx.applicationContext)
                 FFmpeg.getInstance().init(ctx.applicationContext)
                 null
-            } catch (ex: Exception) { ex.message ?: "error" }
+            } catch (ex: Throwable) { ex.message ?: "error" }
         }
         if (fail == null) ready = true else { msg = "Mesin gagal nyala: $fail"; err = true }
         clip.getText()?.text?.trim()?.let { if (url.isEmpty() && it.startsWith("http")) url = it }
+        val cf = File(ctx.filesDir, "crash.txt")
+        if (cf.exists()) {
+            msg = "App tadi crash:\n" + cf.readLines().filter { it.isNotBlank() }.take(7).joinToString("\n") { it.trim().take(110) }
+            err = true
+            cf.delete()
+        }
     }
     LaunchedEffect(shared.value, ready) {
         val s = shared.value
